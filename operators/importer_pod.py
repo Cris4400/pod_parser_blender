@@ -40,7 +40,7 @@ class ImporterPodFileOperator(bpy.types.Operator):
 
         try:
             # Ejecutar el flujo de lectura, procesamiento y escritura de una sola vez
-            pod_data = PodReader(self.filepath).pod_binary_reader()
+            pod_data = PodReader(input_file=self.filepath).read_pod_file()
             processed_data = PodProcessor().process_pod_data(pod_data)
             ObjWriter(tex_dir).obj_writer(processed_data)
             

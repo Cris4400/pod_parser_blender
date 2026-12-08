@@ -1,4 +1,4 @@
-from pod_logic.utils.utils import *
+from .utils.utils import *
 
 class PodReader:
     ENDING_TAG_MASK = 0x80

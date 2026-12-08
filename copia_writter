@@ -1,0 +1,377 @@
+import bpy
+import mathutils
+from mathutils import Vector
+import os
+
+class ObjWriter:
+    def __init__(self, texture_directory):
+        self.texture_directory = texture_directory
+        
+    def obj_writer(self, pod_data):
+        scene = self.create_scene()
+        
+        # Blender plugin only exports one scene (selected one)
+        scene_data = pod_data["Scene Data Block"][0]
+        scene.render.fps  = scene_data["FPS"]
+        scene.frame_start = 1
+        scene.frame_end   = int(scene_data["Num. Frames"])
+        
+        pod_collection = bpy.data.collections.get("POD Objects Collection")
+        
+        n_meshes_blocks  = scene_data["Num. Mesh Nodes"]
+        n_cameras_blocks = scene_data["Num. Cameras"]
+        n_lights_blocks  = scene_data["Num. Lights"]
+        n_nodes_blocks   = scene_data["Num. Nodes"]    
+                
+        if ((n_meshes_blocks + n_cameras_blocks + n_lights_blocks) != n_nodes_blocks):
+            print("EXCEPTION")
+            return
+        
+        nodes_data = scene_data["Node"]
+        meshes_nodes  = nodes_data[0:n_meshes_blocks]
+        cameras_nodes = nodes_data[n_meshes_blocks:n_cameras_blocks]
+        lights_nodes  = nodes_data[n_cameras_blocks:n_lights_blocks]
+        
+        self.create_armature()
+        for mesh in [meshes_nodes[0]]:
+            meshes = scene_data["Mesh"] 
+            textures  = scene_data["Texture"]
+            materials = scene_data["Material"]
+            
+            material_index = mesh["Material Index"]
+            material = materials[material_index]
+            
+            obj_mesh = self.create_mesh(mesh, meshes)    
+            
+            pod_collection.objects.link(obj_mesh)
+            #self.create_animation(scene, mesh, meshes_nodes, obj_mesh)
+            self.create_bone(scene, mesh, meshes_nodes, obj_mesh)
+            self.create_material(material, textures, obj_mesh)
+             
+        
+        for camera in cameras_nodes:
+            print(camera["Node Name"])
+        
+        for light in lights_nodes:
+            print(light["Node Name"])
+        
+        print("END")
+        
+    def create_scene(self):        
+        old_scene = bpy.context.scene
+        scene = bpy.data.scenes.new("POD Scene")
+        bpy.context.window.scene = scene
+        bpy.data.scenes.remove(old_scene)
+        bpy.ops.outliner.orphans_purge(
+            do_local_ids=True,
+            do_linked_ids=True,
+            do_recursive=True
+        )
+        pod_collection = bpy.data.collections.new(
+            "POD Objects Collection"
+        )
+        scene.collection.children.link(pod_collection)
+        
+        return scene
+
+    def create_mesh(self, mesh_node, meshes):
+        mesh_index   = mesh_node["Node Index"]
+        mesh_data    = meshes[mesh_index]  
+        
+        vertex_index_list = mesh_data["Vertex Index List"]
+        faces = [
+            vertex_index_list[i:i + 3]
+            for i in range(0, len(vertex_index_list), 3)
+        ] 
+        
+        mesh_name = mesh_node["Node Name"]
+        mesh = bpy.data.meshes.new(mesh_name)
+        vertices = self.invert_coords(mesh_data["Vertex List"])
+        normals = self.invert_coords(mesh_data["Normal List"])
+        mesh.from_pydata(vertices, [], faces)
+        mesh.update()
+        
+        #print(f'vertices = {vertices}')
+        #print(f'faces = {faces}')
+        #print(f'normals = {normals}')
+        
+        mesh.normals_split_custom_set_from_vertices(normals)
+        
+        uvs = mesh_data["UVW List"]
+        uv_layer = mesh.uv_layers.new(name="UVMap")
+        for loop in mesh.loops:
+            vertex_index = loop.vertex_index
+            uv_layer.data[loop.index].uv = uvs[vertex_index]
+            
+        mesh.calc_tangents()
+            
+        color_attr = mesh.color_attributes.new(
+            name="Color",
+            type='FLOAT_COLOR',
+            domain='POINT'
+        )
+        
+        for i, color in enumerate(mesh_data["Vertex Colour List"]):
+            color_attr.data[i].color = color
+            
+        obj = bpy.data.objects.new(
+            mesh_name,
+            mesh
+        )
+    
+        return obj
+    
+    def create_animation(self, scene, node, nodes, obj):
+        animation = node["Animation Matrix"]
+        parent_index = int(node["Parent Index"])
+        
+        if parent_index != -1:
+            parent_node = nodes[parent_index]
+          
+        index = 0
+        n_frames = len(animation)//16
+        for frame in range(n_frames):  
+            scene.frame_set(frame)
+            
+            m = self.convert_pod_matrix(animation[index:index+16])
+            m.transpose()
+            loc, rot, scale = m.decompose()
+          
+            obj.location = loc
+            obj.rotation_mode = 'QUATERNION'
+            obj.rotation_quaternion = rot
+            obj.scale = scale
+
+            obj.keyframe_insert("location", frame=frame)
+            obj.keyframe_insert("rotation_quaternion", frame=frame)
+            obj.keyframe_insert("scale", frame=frame)
+
+            index += 16    
+            
+    def create_armature(self):
+        armature_data = bpy.data.armatures.new("CharacterArmature")
+        armature_obj = bpy.data.objects.new("CharacterArmature", armature_data)
+
+        pod_collection = bpy.data.collections.get("POD Objects Collection")
+        pod_collection.objects.link(armature_obj)
+            
+    def create_bone(self, scene, node, nodes, obj):
+        armature = bpy.data.objects["CharacterArmature"]
+        
+        bpy.context.view_layer.objects.active = armature
+        armature.select_set(True)
+        bpy.ops.object.mode_set(mode='EDIT')
+        
+        animation = node["Animation Matrix"]
+        parent_index = int(node["Parent Index"])
+        
+        M0 = self.convert_pod_matrix(animation[0:16])
+        M0.transpose()
+        print(f'rest_matrix = {M0}')
+                
+        for vertex in obj.data.vertices:
+            vertex.co = M0 @ vertex.co  
+        
+        bone = armature.data.edit_bones.new(node["Node Name"])
+        bone.use_connect = False
+    
+        if parent_index != -1:
+            parent_node = nodes[parent_index]
+            bone.parent = armature.data.edit_bones[parent_node["Node Name"]]   
+          
+        bone_length = 10.0
+    
+        loc, rot, scale = M0.decompose()
+        bone.head = loc
+        bone.tail = loc + rot @ Vector((0, bone_length, 0))
+        bone.use_deform = True 
+              
+        bpy.ops.object.mode_set(mode='OBJECT')
+        
+        pose_bone = armature.pose.bones[node["Node Name"]]
+        pose_bone.rotation_mode = 'QUATERNION'
+        
+        M0_inv = M0.inverted()
+        n_frames = len(animation) // 16
+        
+        for index in range(n_frames):
+            scene.frame_set(index + 1)
+
+            # Matriz original de este fotograma
+            start = index * 16
+            Mi = self.convert_pod_matrix(animation[start:start + 16])
+            Mi.transpose()
+
+            # Transformación relativa a la pose de reposo
+            M_rel = M0.inverted() @ Mi
+            pose_bone.matrix_basis = M_rel
+
+            pose_bone.keyframe_insert("location", frame=index + 1)
+            pose_bone.keyframe_insert("rotation_quaternion", frame=index + 1)
+            pose_bone.keyframe_insert("scale", frame=index + 1)
+            
+        modifier = obj.modifiers.new("Armature", 'ARMATURE')
+        modifier.object = armature
+        modifier.use_vertex_groups = True
+        modifier.use_bone_envelopes = False
+        
+        group_name = node["Node Name"]
+        group = obj.vertex_groups.get(group_name)
+        
+        if group is None:
+            group = obj.vertex_groups.new(name=group_name)
+            
+        group.add(
+            range(len(obj.data.vertices)),
+            1.0,
+            'REPLACE'
+        )
+
+    def create_material(self, material_block, textures, obj):
+        material_name = material_block["Material Name"]
+        material = bpy.data.materials.new(name=material_name)
+        material.use_nodes = True       
+
+        nodes = material.node_tree.nodes
+        links = material.node_tree.links
+        texture_index = material_block["Diffuse Texture Index"]
+        material_texture_name = textures[texture_index]["Texture Name"]     
+        
+        material_texture_path = None
+        if self.texture_directory:
+            for filename in os.listdir(self.texture_directory):
+                if os.path.splitext(filename)[0] == os.path.splitext(material_texture_name)[0]:
+                    material_texture_path = os.path.join(
+                        self.texture_directory,
+                        filename
+                    )
+                    break
+            
+        nodes.clear()       
+
+        bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+        texture = nodes.new("ShaderNodeTexImage")
+
+        try:
+            image = bpy.data.images.load(material_texture_path)
+            texture.image = image       
+
+            links.new(
+                texture.outputs["Color"],
+                bsdf.inputs["Base Color"]
+            ) 
+        except:
+            pass    
+
+        output = nodes.new("ShaderNodeOutputMaterial")
+
+        links.new(
+            bsdf.outputs["BSDF"],
+            output.inputs["Surface"]
+        )
+        
+        obj.data.materials.clear()
+        obj.data.materials.append(material)
+
+    def convert_pod_matrix(self, m):
+        # Cambiar signo de la primera fila
+        # Cambiar signo de la primera columna
+        # Intercambiar fila 2 y fila 3
+        # Intercambiar columna 2 y columna 3
+        
+        toRet = mathutils.Matrix((
+            [ m[0], -m[2], -m[1], -m[3] ],
+            [-m[8],  m[10], m[9],  m[11]],
+            [-m[4],  m[6],  m[5],  m[7] ],
+            [-m[12], m[14], m[13], m[15]]
+        ))
+    
+        return toRet
+ 
+    def invert_coords(self, coords):
+        return [(-x, z, y) for x, y, z in coords]
+        
+        
+        
+        
+        
+        
+        
+        
+        
+import bpy
+from ..reader.pod_reader import PodReader
+from ..processor.pod_processor import PodProcessor
+from ..writer.obj_writer import ObjWriter
+
+class ImporterPodTextureDirectoryOperator(bpy.types.Operator):
+    bl_idname = "importer.pod_texture_directory"
+    bl_label = "Select Texture Directory"
+
+    pod_filepath: bpy.props.StringProperty(
+        name="POD File",
+        description="POD file to import"
+    )
+
+    directory: bpy.props.StringProperty(
+        subtype='DIR_PATH'
+    )
+
+    @classmethod
+    def poll(cls, context):
+        return True
+    
+    def draw(self, context):
+        layout = self.layout
+        layout.ui_units_x = 30
+        box = layout.box()
+        box.label(text="Select the directory containing the textures referenced by the POD file (it can be empty).")
+        layout.prop(self, "directory", text="")
+
+    def execute(self, context):
+        pod_data = PodReader(self.pod_filepath).pod_reader()
+        processed_data = PodProcessor().pod_processor(pod_data)
+        ObjWriter(self.directory).obj_writer(processed_data)
+        return {'FINISHED'}
+
+    def invoke(self, context, event):
+        wm = context.window_manager
+        return wm.invoke_props_dialog(self)
+    
+    
+    
+    
+    
+    
+    
+    
+    
+            # 1. Eliminar los objetos de la escena actual.
+        bpy.ops.object.select_all(action="SELECT")
+        bpy.ops.object.delete(use_global=False)
+
+        # 3. Eliminar datablocks huérfanos.
+        datablock_collections = (
+            bpy.data.meshes,
+            bpy.data.curves,
+            bpy.data.armatures,
+            bpy.data.cameras,
+            bpy.data.lights,
+            bpy.data.materials,
+            bpy.data.actions,
+            bpy.data.textures,
+            bpy.data.particles,
+            bpy.data.node_groups,
+        )
+
+        for datablocks in datablock_collections:
+            for datablock in list(datablocks):
+                if datablock.users == 0:
+                    datablocks.remove(datablock)
+
+        # 4. Purgar recursivamente los demás datablocks huérfanos.
+        bpy.ops.outliner.orphans_purge(
+            do_local_ids=True,
+            do_linked_ids=True,
+            do_recursive=True,
+        )

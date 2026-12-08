@@ -1,5 +1,6 @@
 import inspect
-from pod_logic.utils.blocks import *
+from .utils.utils import *
+from .utils.blocks import *
 
 class PodProcessor:
     # Recibe un map con todos los datos leidos
