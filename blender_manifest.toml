@@ -1,0 +1,10 @@
+schema_version = "1.0.0"
+id = "pod_importer"
+version = "1.0.0"
+name = "PowerVR POD Importer"
+tagline = "Import PowerVR POD files"
+maintainer = "Cris4400"
+type = "add-on"
+tags = ["Import-Export"]
+blender_version_min = "4.2.0"
+license = [ "SPDX:GPL-3.0-or-later", ]
